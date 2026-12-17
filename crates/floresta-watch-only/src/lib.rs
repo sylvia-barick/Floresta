@@ -521,10 +521,10 @@ where
         transaction_to_cache: CachedTransaction,
     ) {
         if let Some(address) = self.address_map.get_mut(&hash) {
+            let mut changed = false;
+
             // This transaction is spending from this address, so we should remove the UTXO
             if is_spend {
-                assert!(value <= address.balance);
-                address.balance -= value;
                 let input = transaction
                     .input
                     .get(index)
@@ -533,9 +533,14 @@ where
                     .utxos
                     .iter()
                     .position(|utxo| *utxo == input.previous_output);
+                // Only debit the balance if the UTXO is still ours, so processing the
+                // same spend twice can't debit it twice.
                 if let Some(idx) = idx {
+                    assert!(value <= address.balance);
+                    address.balance -= value;
                     let utxo = address.utxos.remove(idx);
                     self.utxo_index.remove(&utxo);
+                    changed = true;
                 }
             } else {
                 // This transaction is creating a new utxo for this address
@@ -543,13 +548,25 @@ where
                     txid: transaction.compute_txid(),
                     vout: index as u32,
                 };
-                address.utxos.push(utxo);
-                self.utxo_index.insert(utxo, hash);
-                address.balance += value;
+                // Processing the same output twice must not count it twice.
+                if !address.utxos.contains(&utxo) {
+                    address.utxos.push(utxo);
+                    self.utxo_index.insert(utxo, hash);
+                    address.balance += value;
+                    changed = true;
+                }
             }
 
             if !address.transactions.contains(&transaction_to_cache.hash) {
                 address.transactions.push(transaction_to_cache.hash);
+                changed = true;
+            }
+
+            // Persist any change, not only a new txid. The txid is already in the history
+            // if this transaction was cached from the mempool, or if an earlier input or
+            // output of it touched this address, and the new balance and UTXOs must still
+            // reach the database, or they are lost on restart.
+            if changed {
                 self.database.update(address);
             }
         }
@@ -1392,6 +1409,147 @@ mod test {
 
         assert_eq!(address.transactions.len(), 2);
         assert_eq!(address.utxos.len(), 1);
+    }
+
+    /// Returns the address as saved in the database, after checking that it matches the
+    /// in-memory one, so nothing would be lost on restart.
+    fn assert_persisted(
+        cache: &AddressCache<MemoryDatabase>,
+        script_hash: &sha256::Hash,
+    ) -> super::CachedAddress {
+        let inner = cache.inner.read().unwrap();
+        let in_memory = inner.address_map.get(script_hash).unwrap();
+        let persisted = inner
+            .database
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|address| address.script_hash == *script_hash)
+            .unwrap();
+
+        assert_eq!(persisted.balance, in_memory.balance);
+        assert_eq!(persisted.utxos, in_memory.utxos);
+        assert_eq!(persisted.transactions, in_memory.transactions);
+
+        persisted
+    }
+
+    #[test]
+    fn test_spend_with_change_to_same_address_is_persisted() {
+        // The transaction in BLOCK_SPEND spends the UTXO from BLOCK_FIRST_UTXO and sends the
+        // change back to the same address, so its input and output touch the same address.
+        let block1 = deserialize_from_str(BLOCK_FIRST_UTXO);
+        let block2 = deserialize_from_str(BLOCK_SPEND);
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        cache.block_process(&block1, 118511).unwrap();
+        cache.block_process(&block2, 118512).unwrap();
+
+        let persisted = assert_persisted(&cache, &script_hash);
+        assert_eq!(persisted.balance, 999_890);
+        assert_eq!(persisted.utxos.len(), 1);
+        assert_eq!(persisted.transactions.len(), 2);
+    }
+
+    #[test]
+    fn test_mempool_transaction_confirmed_later_is_persisted() {
+        // A transaction broadcast through the Electrum server is cached from the mempool
+        // first, so its txid is already in the history when its block is processed.
+        let block1 = deserialize_from_str(BLOCK_FIRST_UTXO);
+        let block2: bitcoin::Block = deserialize_from_str(BLOCK_SPEND);
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        cache.block_process(&block1, 118511).unwrap();
+        cache.cache_mempool_transaction(&block2.txdata[1]).unwrap();
+        cache.block_process(&block2, 118512).unwrap();
+
+        let persisted = assert_persisted(&cache, &script_hash);
+        assert_eq!(persisted.balance, 999_890);
+        assert_eq!(
+            persisted.utxos,
+            vec![OutPoint {
+                txid: block2.txdata[1].compute_txid(),
+                vout: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_two_outputs_to_same_address_are_persisted() {
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        let output = |sats| TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: address.script_pubkey(),
+        };
+        let transaction = Transaction {
+            version: Version::ONE,
+            lock_time: LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![output(1_000), output(2_000)],
+        };
+
+        for (vout, out) in transaction.output.iter().enumerate() {
+            cache
+                .cache_transaction(
+                    &transaction,
+                    10,
+                    out.value.to_sat(),
+                    MerkleProof::default(),
+                    1,
+                    vout,
+                    false,
+                    script_hash,
+                )
+                .unwrap();
+        }
+
+        let persisted = assert_persisted(&cache, &script_hash);
+        assert_eq!(persisted.balance, 3_000);
+        assert_eq!(persisted.utxos.len(), 2);
+    }
+
+    #[test]
+    fn test_reprocessing_blocks_does_not_count_twice() {
+        let block1 = deserialize_from_str(BLOCK_FIRST_UTXO);
+        let block2: bitcoin::Block = deserialize_from_str(BLOCK_SPEND);
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        cache.block_process(&block1, 118511).unwrap();
+        cache.block_process(&block1, 118511).unwrap();
+        let persisted = assert_persisted(&cache, &script_hash);
+        assert_eq!(persisted.balance, 1_000_000);
+        assert_eq!(persisted.utxos.len(), 1);
+
+        cache.block_process(&block2, 118512).unwrap();
+        cache.block_process(&block2, 118512).unwrap();
+        // Spending the same UTXO again must not debit the balance a second time.
+        let spend = &block2.txdata[1];
+        cache
+            .cache_transaction(
+                spend,
+                118512,
+                1_000_000,
+                MerkleProof::default(),
+                1,
+                0,
+                true,
+                script_hash,
+            )
+            .unwrap();
+
+        let persisted = assert_persisted(&cache, &script_hash);
+        assert_eq!(persisted.balance, 999_890);
+        assert_eq!(persisted.utxos.len(), 1);
+        assert_eq!(persisted.transactions.len(), 2);
     }
 
     #[test]
